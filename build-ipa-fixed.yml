@@ -1,0 +1,132 @@
+name: Build IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p BuildApp
+
+          if [ -f source.zip ]; then
+            echo "Unzipping source..."
+            unzip -o source.zip -d BuildApp/
+          elif [ -d src ]; then
+            echo "Copying src/..."
+            cp -R src/. BuildApp/
+          else
+            echo "ERROR: Neither source.zip nor src/ exists."
+            exit 1
+          fi
+
+          echo "Swift source files found:"
+          find BuildApp -type f -name '*.swift' \
+            ! -name '._*' \
+            ! -path '*/__MACOSX/*' \
+            -print
+
+      - name: Compile with swiftc
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # Use a Bash array so paths containing spaces remain a single argument.
+          SWIFT_FILES=()
+          while IFS= read -r -d '' file; do
+            SWIFT_FILES+=("$file")
+          done < <(
+            find BuildApp -type f -name '*.swift' \
+              ! -name '._*' \
+              ! -path '*/__MACOSX/*' \
+              -print0
+          )
+
+          if [ "${#SWIFT_FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No Swift source files found."
+            exit 1
+          fi
+
+          echo "Found ${#SWIFT_FILES[@]} Swift source files:"
+          printf '  %s\n' "${SWIFT_FILES[@]}"
+
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK: $SDK_PATH"
+          swiftc --version
+          echo "--- Compiling ---"
+
+          swiftc \
+            -parse-as-library \
+            -target arm64-apple-ios17.0 \
+            -sdk "$SDK_PATH" \
+            -o BuildAppBinary \
+            "${SWIFT_FILES[@]}" \
+            -framework Foundation \
+            -framework UIKit \
+            -framework SwiftUI
+
+          echo "Compilation succeeded."
+          ls -lh BuildAppBinary
+          file BuildAppBinary
+
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_NAME="BuildApp"
+          BUNDLE_ID="com.buildbox.app"
+
+          mkdir -p "$APP_NAME.app"
+          cp BuildAppBinary "$APP_NAME.app/$APP_NAME"
+
+          cat > "$APP_NAME.app/Info.plist" << 'PLISTEOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleIdentifier</key>
+            <string>com.buildbox.app</string>
+            <key>CFBundleName</key>
+            <string>BuildApp</string>
+            <key>CFBundleExecutable</key>
+            <string>BuildApp</string>
+            <key>CFBundleVersion</key>
+            <string>1.0.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0.0</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSRequiresIPhoneOS</key>
+            <true/>
+            <key>UILaunchScreen</key>
+            <dict/>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+            </array>
+          </dict>
+          </plist>
+          PLISTEOF
+
+          mkdir -p Payload
+          cp -R "$APP_NAME.app" Payload/
+          /usr/bin/zip -r BuildApp-unsigned.ipa Payload/
+          echo "IPA created:"
+          ls -lh BuildApp-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-ipa
+          path: BuildApp-unsigned.ipa
