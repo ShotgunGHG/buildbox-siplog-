@@ -1,0 +1,136 @@
+
+name: Build SipLog IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p BuildApp
+
+          if [ -f source.zip ]; then
+            echo "Extracting source.zip..."
+            unzip -oq source.zip -d BuildApp/
+          elif [ -d src ]; then
+            echo "Copying src directory..."
+            cp -R src/. BuildApp/
+          else
+            echo "ERROR: source.zip or src directory not found."
+            exit 1
+          fi
+
+          echo "Searching for Package.swift..."
+
+          PACKAGE_FILE="$(find BuildApp -type f -name Package.swift \
+            ! -path '*/__MACOSX/*' | head -n 1)"
+
+          if [ -z "$PACKAGE_FILE" ]; then
+            echo "ERROR: Package.swift not found."
+            exit 1
+          fi
+
+          PACKAGE_DIR="$(dirname "$PACKAGE_FILE")"
+
+          echo "Package found: $PACKAGE_DIR"
+          echo "PACKAGE_DIR=$PACKAGE_DIR" >> "$GITHUB_ENV"
+
+          echo "Swift files found:"
+          find "$PACKAGE_DIR" -type f -name '*.swift' \
+            ! -name '._*' \
+            ! -path '*/__MACOSX/*' | wc -l
+
+          echo "Package manifest:"
+          cat "$PACKAGE_FILE"
+
+      - name: Check Xcode
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          xcodebuild -version
+          swift --version
+          xcodebuild -showsdks
+
+      - name: Resolve Swift packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$PACKAGE_DIR"
+
+          xcodebuild \
+            -resolvePackageDependencies \
+            -scheme SipLog
+
+      - name: Build and archive SipLog
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCHIVE_PATH="$GITHUB_WORKSPACE/SipLog.xcarchive"
+
+          cd "$PACKAGE_DIR"
+
+          echo "Building SipLog for iOS..."
+
+          xcodebuild \
+            -scheme SipLog \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+          echo "Archive created."
+
+          if [ ! -d "$ARCHIVE_PATH/Products/Applications/SipLog.app" ]; then
+            echo "ERROR: SipLog.app not found in archive."
+            find "$ARCHIVE_PATH/Products" -maxdepth 4 -print
+            exit 1
+          fi
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_PATH="$GITHUB_WORKSPACE/SipLog.xcarchive/Products/Applications/SipLog.app"
+
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+
+          /usr/bin/zip -qry BuildApp-unsigned.ipa Payload
+
+          echo "IPA created:"
+          ls -lh BuildApp-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SipLog-unsigned-IPA
+          path: BuildApp-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload Xcode archive
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SipLog-Xcode-Archive
+          path: SipLog.xcarchive
+          if-no-files-found: error
